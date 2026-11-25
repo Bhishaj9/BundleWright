@@ -674,8 +674,16 @@ CMD="${{1:-up}}"
 case "$CMD" in
   up|start)
     echo "==> Deploying {bundle}..."
-    docker compose up -d --build
+    # Application only: the observability containers publish fixed host ports
+    # (3100/12345/3000) and fail to bind on any host that already runs a stack.
+    # Use `./deploy.sh full` when you do want loki + alloy + grafana here.
+    docker compose up -d --build intelligence-service
     echo "==> Running readiness probe..."
+    ./verify.sh
+    ;;
+  full)
+    echo "==> Deploying {bundle} with observability..."
+    docker compose up -d --build
     ./verify.sh
     ;;
   down|stop)
@@ -685,7 +693,7 @@ case "$CMD" in
   restart)
     echo "==> Restarting {bundle}..."
     docker compose down
-    docker compose up -d --build
+    docker compose up -d --build intelligence-service
     ./verify.sh
     ;;
   *)
@@ -705,7 +713,7 @@ CMD="${{1:-up}}"
 case "$CMD" in
   up|start)
     echo "==> Deploying {bundle}..."
-    docker compose up -d --build
+    docker compose up -d --build intelligence-service
     echo "==> Waiting for intelligence-service to report healthy..."
     for _ in $(seq 1 30); do
       if docker compose ps intelligence-service | grep -q "healthy"; then
@@ -722,7 +730,7 @@ case "$CMD" in
   restart)
     echo "==> Restarting {bundle}..."
     docker compose down
-    docker compose up -d --build
+    docker compose up -d --build intelligence-service
     ;;
   *)
     docker compose "$@"
