@@ -171,7 +171,10 @@ DEFAULT_ENDPOINTS: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/conversation/session", "purpose": "conversation session create"},
     {"method": "POST", "path": "/api/v1/conversation/session/scratch", "purpose": "conversation scratch session"},
     {"method": "POST", "path": "/api/v1/conversation/ticket", "purpose": "session ticket issue"},
-    {"method": "POST", "path": "/api/v1/conversation/message", "purpose": "conversation turn"},
+    {"method": "GET", "path": "/api/v1/conversation/session/{session_id}", "purpose": "session state read"},
+    # Conversation mutation is WebSocket-only: turns, approvals, undo and finalize
+    # are commands on the socket. There is deliberately no REST fallback, so listing
+    # one here would advertise an endpoint the engine returns 404 for.
     {"method": "WS", "path": "/api/v1/conversation/ws/{session_id}", "purpose": "Gemini Live relay"},
     {"method": "WS", "path": "/api/v1/conversation/agent/live", "purpose": "agent live socket"},
 )
