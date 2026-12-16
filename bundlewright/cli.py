@@ -11,46 +11,51 @@ bundle:
       secrets/               service credentials (optional)
       .env, .env.example
       docker-compose.yml
-      deploy.sh, deploy.ps1, launcher.sh, verify.sh, verify.ps1
+      deploy.sh, deploy.ps1, launcher.sh, launcher.cmd, verify.sh, verify.ps1
       VERSION.txt, RELEASE_MANIFEST.md, SECURITY.md, SHA256SUMS
+      db/migrations/        (when --with-postgres)
 
 ...and emits a `.tar.gz` of that directory, reporting the archive size in KB
 and its SHA-256.
 
 Design rules encoded here (each one comes from a real production defect):
 
- 1. LITERAL ENV — model and location values are written into
+ 1. LITERAL ENV — model, location and feature values are written into
     docker-compose.yml as literal strings, never as `${VAR:-default}`. Compose
     interpolation resolves the operator's shell environment *before* the bundle
     `.env`, so an exported LITELLM_* / VERTEXAI_LOCATION silently overrode a
-    bundle and produced 503 PROVIDER_UNAVAILABLE. Only secrets
-    (INTELLIGENCE_API_KEY) stay interpolated.
+    bundle and produced 503 PROVIDER_UNAVAILABLE. Only secrets and explicitly
+    deployer-owned keys (INTELLIGENCE_API_KEY, compose_interpolated, HOST_PORT,
+    COMPOSE_PROJECT_NAME, POSTGRES_PASSWORD, GRAFANA_ADMIN_PASSWORD) stay
+    interpolated.
  2. SUMS LAST — all files are written first, SHA256SUMS is generated after
     every other file exists, then the archive is created, then the archive is
     hashed. Generating sums before final edits made the archive fail its own
     integrity check.
  3. CONTAINER NAME — `container_name` is derived from the compose project name
     (or omitted entirely) so two bundles can run side by side.
- 4. EXPLICIT EXTRACT DIR — a temp extraction directory outside the workspace is
-    an explicit CLI argument (`--extract-dir`), never a hardcoded path.
+ 4. EXPLICIT EXTRACT DIR — callers extract the produced archive wherever they
+    choose; the tool never writes outside `--out-dir`.
  5. MODEL REALITY — a small KNOWN_INVALID table rejects model/location pairs
     that are known not to exist upstream, with `--allow-unverified-models` as
     the escape hatch.
 
 Usage:
-    python scripts/bundle_packager.py --repo . --version v1.0.0 --image-tag app:v1.0.0
+    python -m bundlewright --repo . --version v1.0.0 --image-tag app:v1.0.0
 
 Self-check:
-    python scripts/bundle_packager.py --self-test
+    python -m bundlewright --self-test
 """
 
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tarfile
@@ -78,21 +83,38 @@ SKIP_DIR_NAMES = frozenset(
         "node_modules",
         ".nox",
         ".tox",
+        "secrets",
     }
 )
 
+#: File names/prefixes never copied into the bundle.
+SKIP_FILE_NAMES = frozenset({".env", "id_rsa", "id_ed25519"})
+SKIP_FILE_PREFIXES = (".env.",)
+
 #: File suffixes never copied into the bundle.
-SKIP_FILE_SUFFIXES = (".pyc", ".pyo", ".pyd")
+SKIP_FILE_SUFFIXES = (".pyc", ".pyo", ".pyd", ".pem", ".key", ".p12")
 
 #: Files in the observability source tree that are not part of a bundle.
 OBSERVABILITY_IGNORE = ("docker-compose.observability.yml", "verify_exposure.sh", "README.md")
 
 #: Env keys allowed to be interpolated in docker-compose.yml. Everything else
 #: bundle-critical is literal (see the module docstring, rule 1).
-INTERPOLATED_ENV_KEYS = frozenset({"INTELLIGENCE_API_KEY"})
+#: (Per-profile required keys are declared via `required_env`.)
 
 #: Env keys that are redacted in `.env.example`.
 _SECRET_KEY_SUFFIXES = ("_API_KEY", "_PASSWORD", "_SECRET", "_TOKEN")
+
+#: Compose environment variable names must be valid identifiers.
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+#: Bundle names flow into filesystem paths and generated launchers.
+_BUNDLE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
+
+#: Compose service names and credential filenames must be safe identifiers.
+_SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+#: Placeholders left from bundle.example.json must never ship silently.
+_PLACEHOLDER_RE = re.compile(r"<[A-Za-z][A-Za-z0-9 _.-]*>")
 
 #: Default `.dockerignore` written into the build context.
 DEFAULT_DOCKERIGNORE = """__pycache__/
@@ -160,39 +182,39 @@ KNOWN_INVALID: tuple[KnownInvalid, ...] = (
 DEFAULT_ENDPOINTS: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/health", "purpose": "process liveness"},
     {"method": "GET", "path": "/ready", "purpose": "readiness + credential/provider checks"},
-    {"method": "POST", "path": "/api/v1/resume/analyze", "purpose": "resume analysis"},
-    {"method": "POST", "path": "/api/v1/resume/analyze/manual", "purpose": "analysis without upload extraction"},
-    {"method": "POST", "path": "/api/v1/resume/review", "purpose": "section review"},
-    {"method": "POST", "path": "/api/v1/resume/improve", "purpose": "grounded improvement pass"},
-    {"method": "POST", "path": "/api/v1/resume/enhance", "purpose": "two source-grounded section suggestions"},
-    {"method": "POST", "path": "/api/v1/job/analyze", "purpose": "job description analysis"},
-    {"method": "POST", "path": "/api/v1/job/match", "purpose": "resume/job matching"},
-    {"method": "POST", "path": "/api/v1/job/optimize", "purpose": "grounded JD optimization"},
-    {"method": "POST", "path": "/api/v1/conversation/session", "purpose": "conversation session create"},
-    {"method": "POST", "path": "/api/v1/conversation/session/scratch", "purpose": "conversation scratch session"},
-    {"method": "POST", "path": "/api/v1/conversation/ticket", "purpose": "session ticket issue"},
-    {"method": "GET", "path": "/api/v1/conversation/session/{session_id}", "purpose": "session state read"},
-    # Conversation mutation is WebSocket-only: turns, approvals, undo and finalize
-    # are commands on the socket. There is deliberately no REST fallback, so listing
-    # one here would advertise an endpoint the engine returns 404 for.
-    {"method": "WS", "path": "/api/v1/conversation/ws/{session_id}", "purpose": "Gemini Live relay"},
-    {"method": "WS", "path": "/api/v1/conversation/agent/live", "purpose": "agent live socket"},
 )
+
+#: Compose service name used for the bundled Postgres database (when enabled).
+POSTGRES_SERVICE = "db"
+
+#: Optional legacy feature flags mapped to environment variables.
+FEATURE_ENV_MAP: dict[str, str] = {
+    "improve_second_pass": "ENABLE_IMPROVE_SECOND_PASS",
+    "consolidated_analyze": "ENABLE_CONSOLIDATED_ANALYZE",
+}
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "name": "",
     "version": "",
     "app_version": "",
     "image_tag": "",
-    "extract_dir": "",
     "port": 7500,
     "project_name": "",
-    # "{project}" is substituted; set to "" to omit container_name entirely so
-    # Compose auto-names the container (best for side-by-side runs).
-    "container_name": "{project}-intelligence",
+    # "{project}" and "{service}" are substituted; set to "" to omit
+    # container_name entirely so Compose auto-names the container.
+    "container_name": "{project}-{service}",
+    "service_name": "app",
     "python_source": "src",
     "include_observability": True,
     "observability_source": "deployment/observability",
+    # Optional self-contained database for internal testing. Production ships
+    # the database separately.
+    "include_postgres": False,
+    "enable_ipv6": False,
+    "postgres_image": "pgvector/pgvector:pg16",
+    "postgres_db": "app",
+    "postgres_user": "app",
+    "postgres_migrations": "db/migrations",
     "secret_path": None,
     "secret_name": "",
     "env_file": ".env",
@@ -203,7 +225,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Env keys copied literally from the resolved .env into compose. The
     # container never sees the bundle-root .env (the image's WORKDIR has no
     # .env), so anything the service needs at runtime must be listed here.
-    "compose_passthrough": ["VERTEX_PROJECT"],
+    "compose_passthrough": [],
+    "compose_interpolated": {},
+    "required_env": [],
+    "extra_env": {},
     "exclusions": ["tests/", "postman/"],
     "purpose": "",
     "credential_model": "",
@@ -211,25 +236,22 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "endpoints": [dict(item) for item in DEFAULT_ENDPOINTS],
     "models": {
         "provider": "vertex_ai",
-        "primary": "gemini-3.5-flash",
+        "primary": "",
         "reasoning": "",
-        "fallbacks": ["gemini-2.5-flash"],
+        "fallbacks": [],
         "vision": "",
         "vision_fallbacks": [],
-        "live": "gemini-live-2.5-flash-native-audio",
+        "live": "",
         "fallback_thinking_level": "LOW",
     },
     "locations": {
-        "text": "asia-south1",
-        "live": "us-central1",
+        "text": "",
+        "live": "",
         # Optional: emitted only when set, so we never invent a conversation
         # region the operator did not ask for.
         "conversation": "",
     },
-    "features": {
-        "improve_second_pass": False,
-        "consolidated_analyze": True,
-    },
+    "features": {},
 }
 
 
@@ -339,10 +361,15 @@ def iter_tree(root: str) -> list[tuple[str, bool]]:
 
 
 def _copy_ignore(directory: str, names: list[str]) -> set[str]:
-    """shutil.copytree ignore hook: drop caches and build artefacts."""
+    """shutil.copytree ignore hook: drop caches, secrets and build artefacts."""
     ignored = set()
     for name in names:
-        if name in SKIP_DIR_NAMES or name.endswith(SKIP_FILE_SUFFIXES):
+        if (
+            name in SKIP_DIR_NAMES
+            or name in SKIP_FILE_NAMES
+            or name.startswith(SKIP_FILE_PREFIXES)
+            or name.endswith(SKIP_FILE_SUFFIXES)
+        ):
             ignored.add(name)
     return ignored
 
@@ -351,6 +378,169 @@ def _copy_ignore_observability(directory: str, names: list[str]) -> set[str]:
     ignored = _copy_ignore(directory, names)
     ignored.update(name for name in names if name in OBSERVABILITY_IGNORE)
     return ignored
+
+
+def _copy_ignore_for(base_root: str, patterns: Iterable[str]):
+    """Build a copytree ignore hook that applies configured exclusions."""
+    cleaned = [str(p).strip().strip("/") for p in patterns if str(p).strip()]
+
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        ignored = _copy_ignore(directory, names)
+        if not cleaned:
+            return ignored
+        rel_dir = os.path.relpath(directory, base_root).replace(os.sep, "/")
+        for name in names:
+            rel = name if rel_dir == "." else f"{rel_dir}/{name}"
+            if any(
+                rel == pattern
+                or rel.startswith(pattern + "/")
+                or fnmatch.fnmatch(rel, pattern)
+                for pattern in cleaned
+            ):
+                ignored.add(name)
+        return ignored
+
+    return ignore
+
+
+def _escape_compose_literal(value: Any) -> str:
+    """Keep literal compose values from being expanded by Compose."""
+    return str(value).replace("$", "$$")
+
+
+def _resolve_in_repo(repo: str, value: Any, key: str) -> str:
+    """Resolve a configured path and require it to stay inside `repo`."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    target = raw if os.path.isabs(raw) else os.path.join(repo, raw)
+    real_repo = os.path.realpath(repo)
+    real_target = os.path.realpath(target)
+    try:
+        contained = os.path.commonpath([real_repo, real_target]) == real_repo
+    except ValueError:
+        contained = False
+    if not contained:
+        raise PackagingError(f"{key} must resolve inside the repository ({repo}): {raw}")
+    return target
+
+
+def _contains_placeholder(value: Any) -> bool:
+    return isinstance(value, str) and bool(_PLACEHOLDER_RE.search(value))
+
+
+def _reject_placeholders(value: Any, path: str) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _reject_placeholders(item, f"{path}.{key}" if path else str(key))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _reject_placeholders(item, f"{path}[{index}]")
+    elif _contains_placeholder(value):
+        raise PackagingError(
+            f"{path} still contains an example placeholder: {value!r}. "
+            "Fill every <...> value in bundle.json before building."
+        )
+
+
+def _validate_env_key(key: Any, section: str) -> str:
+    name = str(key)
+    if not _ENV_KEY_RE.match(name):
+        raise PackagingError(f"{section} has an invalid environment variable name: {name!r}")
+    return name
+
+
+def _builtin_reserved_env_keys(config: dict[str, Any]) -> frozenset[str]:
+    keys = {
+        "ENVIRONMENT",
+        "PYTHONUNBUFFERED",
+        "LOG_LEVEL",
+        "SERVICE_NAME",
+        "HOST_PORT",
+        "STORAGE_DIR",
+        "VERTEX_CREDENTIALS_PATH",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "LITELLM_PROVIDER",
+        "LITELLM_DEFAULT_MODEL",
+        "LITELLM_REASONING_MODEL",
+        "LITELLM_FALLBACK_MODEL",
+        "LITELLM_VISION_MODEL",
+        "LITELLM_VISION_FALLBACK_MODEL",
+        "DEFAULT_INFERENCE_REGION",
+        "VERTEXAI_LOCATION",
+        "GEMINI_LIVE_LOCATION",
+        "GEMINI_LIVE_MODEL",
+        "GEMINI_FALLBACK_THINKING_LEVEL",
+        "CORS_ORIGINS",
+        "CONVERSATION_VERTEXAI_LOCATION",
+        "DATABASE_URL",
+        "POSTGRES_PASSWORD",
+    }
+    keys.update(str(key) for key in (config.get("required_env") or []))
+    for feature in config.get("features") or {}:
+        if feature in FEATURE_ENV_MAP:
+            keys.add(FEATURE_ENV_MAP[feature])
+    return frozenset(keys)
+
+
+def _validate_env_settings(config: dict[str, Any]) -> None:
+    """Reject profile env entries that undermine the literal/secret invariants."""
+    reserved = _builtin_reserved_env_keys(config)
+    extra_env = config.get("extra_env") or {}
+    passthrough = config.get("compose_passthrough") or []
+    interpolated = config.get("compose_interpolated") or {}
+    required_env = config.get("required_env") or []
+    declared = set()
+
+    for key in required_env:
+        name = _validate_env_key(key, "required_env")
+        if name in declared:
+            raise PackagingError(f"required_env key '{name}' is declared more than once")
+        declared.add(name)
+
+    for key, value in extra_env.items():
+        name = _validate_env_key(key, "extra_env")
+        if is_secret_key(name):
+            raise PackagingError(
+                f"extra_env key '{name}' looks like a credential; use compose_interpolated instead"
+            )
+        if name in reserved:
+            raise PackagingError(
+                f"extra_env key '{name}' collides with a bundle-pinned env key; "
+                "set it through models/locations/features instead"
+            )
+        if any(ch in str(value) for ch in "\r\n"):
+            raise PackagingError(f"extra_env value for '{name}' must be a single line")
+
+    for key in passthrough:
+        name = _validate_env_key(key, "compose_passthrough")
+        if is_secret_key(name):
+            raise PackagingError(
+                f"compose_passthrough key '{name}' looks like a credential; "
+                "use compose_interpolated instead"
+            )
+        if name in reserved:
+            raise PackagingError(
+                f"compose_passthrough key '{name}' is already emitted from the profile; remove it"
+            )
+        if name in extra_env or name in interpolated:
+            raise PackagingError(
+                f"compose_passthrough key '{name}' is declared more than once in the profile"
+            )
+
+    for key, value in interpolated.items():
+        name = _validate_env_key(key, "compose_interpolated")
+        if name in reserved:
+            raise PackagingError(
+                f"compose_interpolated key '{name}' collides with a bundle-pinned env key; "
+                "pinned model/location values must remain literal"
+            )
+        if name in extra_env:
+            raise PackagingError(
+                f"compose_interpolated key '{name}' is also declared in extra_env"
+            )
+        if any(ch in str(value) for ch in "\r\n"):
+            raise PackagingError(f"compose_interpolated default for '{name}' must be a single line")
 
 
 # ---------------------------------------------------------------------------
@@ -404,20 +594,94 @@ def validate_compose_template(template_path: str, image_tag: str) -> None:
     )
 
 
-def validate_config(config: dict[str, Any], repo: str) -> None:
-    """Fail fast on missing required inputs and missing source paths."""
+def validate_config(config: dict[str, Any], repo: str, dry_run: bool = False) -> None:
+    """Fail fast on missing required inputs, invalid profile values and paths."""
     missing: list[str] = []
-    if not config.get("version"):
-        missing.append("version (--version or config 'version')")
-    if not config.get("image_tag"):
-        missing.append("image_tag (--image-tag or config 'image_tag')")
+    if not dry_run:
+        if not config.get("version"):
+            missing.append("version (--version or config 'version')")
+        if not config.get("image_tag"):
+            missing.append("image_tag (--image-tag or config 'image_tag')")
     if missing:
         raise PackagingError("missing required input(s): " + "; ".join(missing))
 
     if not os.path.isdir(repo):
         raise PackagingError(f"repo does not exist or is not a directory: {repo}")
 
-    python_source = os.path.join(repo, str(config["python_source"]))
+    _reject_placeholders(
+        {
+            key: config.get(key)
+            for key in (
+                "name",
+                "project_name",
+                "service_name",
+                "image_tag",
+                "container_name",
+                "postgres_db",
+                "postgres_user",
+                "postgres_image",
+                "postgres_migrations",
+                "out_dir",
+                "python_source",
+                "env_file",
+                "observability_source",
+                "secret_name",
+                "models",
+                "locations",
+                "features",
+                "extra_env",
+                "compose_passthrough",
+                "compose_interpolated",
+                "required_env",
+                "cors_origins",
+                "endpoints",
+            )
+        },
+        "config",
+    )
+
+    name = str(config.get("name") or "").strip()
+    if name and (not _BUNDLE_NAME_RE.match(name) or ".." in name):
+        raise PackagingError(
+            f"name must be a path-safe, single-line identifier (letters, digits, space, ._-): {name!r}"
+        )
+    service_name = str(config.get("service_name") or "app").strip()
+    if not _SERVICE_NAME_RE.match(service_name) or ".." in service_name:
+        raise PackagingError(f"service_name is not a valid compose service name: {service_name!r}")
+    container_name = str(config.get("container_name") or "")
+    if any(ch in container_name for ch in "\r\n"):
+        raise PackagingError("container_name must be a single line")
+    image_tag = str(config.get("image_tag") or "")
+    if any(ch.isspace() for ch in image_tag):
+        raise PackagingError(f"image_tag must not contain whitespace: {image_tag!r}")
+    port = config.get("port")
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        raise PackagingError(f"port must be an integer between 1 and 65535: {port!r}")
+
+    models = config.get("models") or {}
+    locations = config.get("locations") or {}
+    features = config.get("features") or {}
+    for feature in features:
+        if feature not in FEATURE_ENV_MAP:
+            raise PackagingError(
+                f"unknown features key '{feature}'; supported: {', '.join(sorted(FEATURE_ENV_MAP))}"
+            )
+    if not str(models.get("provider") or "").strip():
+        raise PackagingError("models.provider is required (e.g. vertex_ai)")
+    if not str(models.get("primary") or "").strip():
+        raise PackagingError("models.primary is required; pin the model matrix in bundle.json")
+    if not str(locations.get("text") or "").strip():
+        raise PackagingError("locations.text is required; pin the text/vision region in bundle.json")
+    has_live_model = bool(str(models.get("live") or "").strip())
+    has_live_location = bool(str(locations.get("live") or "").strip())
+    if has_live_model != has_live_location:
+        raise PackagingError(
+            "models.live and locations.live must be set together (or both left empty)"
+        )
+
+    _validate_env_settings(config)
+
+    python_source = _resolve_in_repo(repo, config.get("python_source"), "python_source")
     if not os.path.isdir(python_source):
         raise PackagingError(f"python source directory not found: {python_source}")
 
@@ -426,27 +690,76 @@ def validate_config(config: dict[str, Any], repo: str) -> None:
         if not os.path.isfile(path):
             raise PackagingError(f"required source file not found: {path}")
 
-    env_file = os.path.join(repo, str(config["env_file"]))
+    env_file = _resolve_in_repo(repo, config.get("env_file"), "env_file")
     if not os.path.isfile(env_file):
         raise PackagingError(f"env file not found: {env_file}")
+    env_values = env_lookup(read_env_file(env_file))
+
+    required_env = [str(key) for key in (config.get("required_env") or [])]
+    missing_required = [key for key in required_env if not env_values.get(key, "").strip()]
+    if missing_required:
+        raise PackagingError(
+            "required_env key(s) missing or empty in "
+            f"{env_file}: {', '.join(missing_required)}"
+        )
 
     if config.get("include_observability"):
-        obs = os.path.join(repo, str(config["observability_source"]))
+        obs = _resolve_in_repo(repo, config.get("observability_source"), "observability_source")
         if not os.path.isdir(obs):
             raise PackagingError(
                 f"observability source not found: {obs} "
                 "(pass --no-observability to build without it)"
             )
 
+    if config.get("include_postgres"):
+        migrations = _resolve_in_repo(
+            repo, config.get("postgres_migrations"), "postgres_migrations"
+        )
+        if not os.path.isdir(migrations):
+            raise PackagingError(
+                f"postgres migrations not found: {migrations} "
+                "(set postgres_migrations in the profile)"
+            )
+        for key in ("postgres_db", "postgres_user"):
+            value = str(config.get(key) or "").strip()
+            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", value):
+                raise PackagingError(f"{key} must be a valid identifier: {value!r}")
+        if not str(config.get("postgres_image") or "").strip():
+            raise PackagingError("postgres_image is required when include_postgres is true")
+        if not env_values.get("POSTGRES_PASSWORD", "").strip():
+            raise PackagingError(
+                f"include_postgres requires a non-empty POSTGRES_PASSWORD in {env_file}; "
+                "the password is bundled so repeated builds stay reproducible"
+            )
+
     template = config.get("compose_template") or "builtin"
     if template != "builtin":
+        template = _resolve_in_repo(repo, template, "compose_template")
         if not os.path.isfile(template):
             raise PackagingError(f"compose template not found: {template}")
         validate_compose_template(template, str(config["image_tag"]))
+        template_text = read_text(template)
+        if service_name not in template_text:
+            raise PackagingError(
+                f"compose template '{template}' does not reference the configured "
+                f"service name '{service_name}'"
+            )
+        if config.get("include_postgres") and POSTGRES_SERVICE not in template_text:
+            raise PackagingError(
+                f"compose template '{template}' must define the '{POSTGRES_SERVICE}' "
+                "service when include_postgres is true"
+            )
 
     secret = (config.get("secret_path") or "").strip()
-    if secret and not os.path.isfile(secret):
-        raise PackagingError(f"embedded secret not found: {secret}")
+    secret_name = str(config.get("secret_name") or "").strip()
+    if secret_name and (
+        not _SERVICE_NAME_RE.match(secret_name) or ".." in secret_name
+    ):
+        raise PackagingError(f"secret_name must be a bare filename: {secret_name!r}")
+    if secret:
+        secret = _resolve_in_repo(repo, secret, "secret_path")
+        if not os.path.isfile(secret):
+            raise PackagingError(f"embedded secret not found: {secret}")
 
 
 # ---------------------------------------------------------------------------
@@ -460,10 +773,13 @@ def render_compose(config: dict[str, Any], env_values: dict[str, str]) -> str:
     locations = config["locations"]
     provider = models.get("provider", "vertex_ai")
     project = config["_project"]
+    service = str(config.get("service_name") or "app").strip()
     slug = _slugify(project)
+    service_slug = _slugify(service)
     network = f"{slug}-net"
     port = int(config["port"])
     secret_name = config["_secret_name"]
+    storage_volume = f"{service_slug}-storage"
 
     primary = qualify_model(models.get("primary", ""), provider)
     reasoning = qualify_model(models.get("reasoning", ""), provider) or primary
@@ -473,6 +789,14 @@ def render_compose(config: dict[str, Any], env_values: dict[str, str]) -> str:
         qualify_model(m, provider) for m in (models.get("vision_fallbacks") or []) if m
     )
     live = qualify_model(models.get("live", ""), provider)
+    pg = bool(config.get("include_postgres"))
+    pg_db = str(config.get("postgres_db") or "app")
+    pg_user = str(config.get("postgres_user") or "app")
+    features = config.get("features") or {}
+    required_env = sorted({str(key) for key in (config.get("required_env") or [])})
+    interpolated_defaults = {
+        str(key): str(value) for key, value in (config.get("compose_interpolated") or {}).items()
+    }
 
     # Ordered literal environment. Model and location values are plain strings:
     # a `${...}` here would let the host shell win (defect 1).
@@ -480,7 +804,7 @@ def render_compose(config: dict[str, Any], env_values: dict[str, str]) -> str:
         ("ENVIRONMENT", "production"),
         ("PYTHONUNBUFFERED", "1"),
         ("LOG_LEVEL", str(config["log_level"])),
-        ("SERVICE_NAME", "intelligence-engine"),
+        ("SERVICE_NAME", service),
         ("HOST_PORT", str(port)),
         ("STORAGE_DIR", "/app/storage"),
         ("VERTEX_CREDENTIALS_PATH", f"/run/secrets/{secret_name}"),
@@ -495,16 +819,11 @@ def render_compose(config: dict[str, Any], env_values: dict[str, str]) -> str:
         ("VERTEXAI_LOCATION", str(locations.get("text", ""))),
         ("GEMINI_LIVE_LOCATION", str(locations.get("live", ""))),
         ("GEMINI_FALLBACK_THINKING_LEVEL", str(models.get("fallback_thinking_level", "LOW"))),
-        (
-            "ENABLE_IMPROVE_SECOND_PASS",
-            "true" if config["features"].get("improve_second_pass") else "false",
-        ),
-        (
-            "ENABLE_CONSOLIDATED_ANALYZE",
-            "true" if config["features"].get("consolidated_analyze") else "false",
-        ),
         ("CORS_ORIGINS", ",".join(config.get("cors_origins") or [])),
     ]
+    for feature, env_key in FEATURE_ENV_MAP.items():
+        if feature in features:
+            env_lines.append((env_key, "true" if features.get(feature) else "false"))
     if live:
         env_lines.append(("GEMINI_LIVE_MODEL", live))
     conversation_location = (locations.get("conversation") or "").strip()
@@ -512,20 +831,39 @@ def render_compose(config: dict[str, Any], env_values: dict[str, str]) -> str:
         env_lines.append(("CONVERSATION_VERTEXAI_LOCATION", conversation_location))
 
     emitted = {key for key, _ in env_lines}
+    for key in sorted((config.get("extra_env") or {})):
+        if key in emitted:
+            continue
+        env_lines.append((str(key), str(config["extra_env"][key])))
+        emitted.add(str(key))
     for key in config.get("compose_passthrough") or []:
-        if key in emitted or key in INTERPOLATED_ENV_KEYS:
+        if key in emitted or key in required_env or key in interpolated_defaults:
             continue
         value = env_values.get(key, "").strip()
         if value:
             env_lines.append((key, value))
             emitted.add(key)
 
-    literal_block = "".join(f"      - {key}={value}\n" for key, value in env_lines)
-    secret_block = "".join(
-        f"      - {key}=${{{key}}}\n" for key in sorted(INTERPOLATED_ENV_KEYS)
+    literal_block = "".join(
+        f"      - {key}={_escape_compose_literal(value)}\n" for key, value in env_lines
     )
+    interpolated_lines = [f"      - {key}=${{{key}}}\n" for key in required_env]
+    if pg:
+        interpolated_lines.append(
+            f"      - DATABASE_URL=postgresql://{pg_user}:${{POSTGRES_PASSWORD}}"
+            f"@{POSTGRES_SERVICE}:5432/{pg_db}\n"
+        )
+    for key in sorted(interpolated_defaults):
+        default = interpolated_defaults[key]
+        interpolated_lines.append(f"      - {key}=${{{key}:-{default}}}\n")
+    interpolated_block = "".join(interpolated_lines)
 
-    container_name = (config.get("container_name") or "").replace("{project}", project).strip()
+    container_name = (
+        (config.get("container_name") or "")
+        .replace("{project}", project)
+        .replace("{service}", service)
+        .strip()
+    )
     container_line = f"    container_name: {container_name}\n" if container_name else ""
 
     parts: list[str] = []
@@ -533,13 +871,14 @@ def render_compose(config: dict[str, Any], env_values: dict[str, str]) -> str:
         "# " + "=" * 76 + "\n"
         f"# {config['_bundle_name']} ({config['version']})\n"
         "#\n"
-        "# Generated by scripts/bundle_packager.py. Edit the packager config and\n"
-        "# repackage instead of editing this file by hand.\n"
+        "# Generated by bundlewright. Edit the bundle.json profile and rebuild\n"
+        "# instead of editing this file by hand.\n"
         "#\n"
-        "# INVARIANT (defect 1): every model and location value below is a LITERAL\n"
-        "# string. Nothing model- or location-related is interpolated from the host\n"
-        "# shell, so an exported LITELLM_* / VERTEXAI_LOCATION cannot override this\n"
-        "# bundle. Only INTELLIGENCE_API_KEY is interpolated.\n"
+        "# INVARIANT (defect 1): model, location and feature values below are LITERAL\n"
+        "# strings, so exported LITELLM_* / VERTEXAI_LOCATION values cannot override\n"
+        "# this bundle. Only required_env, compose_interpolated, HOST_PORT,\n"
+        "# COMPOSE_PROJECT_NAME, POSTGRES_PASSWORD and GRAFANA_ADMIN_PASSWORD are\n"
+        "# interpolated.\n"
         "#\n"
         "# INVARIANT (defect 2): SHA256SUMS is written after every other file and\n"
         "# covers the files listed in it, except itself.\n"
@@ -547,18 +886,24 @@ def render_compose(config: dict[str, Any], env_values: dict[str, str]) -> str:
     )
     parts.append(f"name: ${{COMPOSE_PROJECT_NAME:-{project}}}\n\n")
     parts.append(f"secrets:\n  service_creds:\n    file: ./secrets/{secret_name}\n\n")
-    parts.append("services:\n  intelligence-service:\n")
+    parts.append(f"services:\n  {service}:\n")
     parts.append(f"    image: {config['image_tag']}\n")
     parts.append("    build:\n      context: ./application\n      dockerfile: Dockerfile\n")
     parts.append(container_line)
     parts.append("    restart: unless-stopped\n")
-    parts.append(f'    ports:\n      - "${{HOST_PORT:-{port}}}:{port}"\n')
+    if pg:
+        parts.append(
+            "    depends_on:\n"
+            f"      {POSTGRES_SERVICE}:\n"
+            "        condition: service_healthy\n"
+        )
+    parts.append(f'    ports:\n      - "0.0.0.0:${{HOST_PORT:-{port}}}:{port}"\n')
     parts.append("    environment:\n")
     parts.append(literal_block)
-    parts.append(secret_block)
+    parts.append(interpolated_block)
     parts.append("    secrets:\n      - source: service_creds\n")
     parts.append(f"        target: {secret_name}\n")
-    parts.append("    volumes:\n      - intelligence-storage:/app/storage\n")
+    parts.append(f"    volumes:\n      - {storage_volume}:/app/storage\n")
     parts.append(f"      - ./secrets/{secret_name}:/run/secrets/{secret_name}:ro\n")
     parts.append(
         "    healthcheck:\n"
@@ -570,8 +915,34 @@ def render_compose(config: dict[str, Any], env_values: dict[str, str]) -> str:
         "      start_period: 20s\n"
     )
     parts.append("    labels:\n")
-    parts.append(f'      logging.jobname: "{slug}-intelligence"\n')
+    parts.append(f'      logging.jobname: "{slug}-{service_slug}"\n')
+    parts.append("    extra_hosts:\n")
+    parts.append('      - "host.docker.internal:host-gateway"\n')
     parts.append(f"    networks:\n      - {network}\n")
+
+    if pg:
+        db_volume = f"{POSTGRES_SERVICE}-data"
+        parts.append(
+            f"\n  {POSTGRES_SERVICE}:\n"
+            f"    image: {config['postgres_image']}\n"
+            f"    container_name: {slug}-{POSTGRES_SERVICE}\n"
+            "    restart: unless-stopped\n"
+            "    environment:\n"
+            f"      - POSTGRES_DB={pg_db}\n"
+            f"      - POSTGRES_USER={pg_user}\n"
+            "      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}\n"
+            '    command: ["postgres", "-c", "max_connections=200"]\n'
+            "    volumes:\n"
+            f"      - {db_volume}:/var/lib/postgresql/data\n"
+            "      - ./db/migrations:/docker-entrypoint-initdb.d:ro\n"
+            "    healthcheck:\n"
+            f'      test: ["CMD-SHELL", "pg_isready -U {pg_user} -d {pg_db}"]\n'
+            "      interval: 10s\n"
+            "      timeout: 5s\n"
+            "      retries: 10\n"
+            "      start_period: 10s\n"
+            f"    networks:\n      - {network}\n"
+        )
 
     if config.get("include_observability"):
         parts.append(
@@ -631,7 +1002,11 @@ def render_compose(config: dict[str, Any], env_values: dict[str, str]) -> str:
         )
 
     parts.append(f"\nnetworks:\n  {network}:\n    driver: bridge\n")
-    volumes = ["intelligence-storage"]
+    if config.get("enable_ipv6"):
+        parts.append("    enable_ipv6: true\n")
+    volumes = [f"{service_slug}-storage"]
+    if pg:
+        volumes.append(f"{POSTGRES_SERVICE}-data")
     if config.get("include_observability"):
         volumes.extend(["loki-data", "alloy-data", "grafana-data"])
     parts.append("\nvolumes:\n")
@@ -648,6 +1023,7 @@ def apply_compose_placeholders(text: str, config: dict[str, Any]) -> str:
         "{{PORT}}": str(config["port"]),
         "{{PROJECT}}": config["_project"],
         "{{BUNDLE_NAME}}": config["_bundle_name"],
+        "{{SERVICE_NAME}}": str(config.get("service_name") or "app"),
         "{{VERSION}}": str(config["version"]),
         "{{SECRET_NAME}}": config["_secret_name"],
     }
@@ -665,6 +1041,12 @@ def render_scripts(config: dict[str, Any]) -> dict[str, tuple[str, str]]:
     """Return {filename: (content, newline)} for the turnkey launchers."""
     bundle = config["_bundle_name"]
     port = int(config["port"])
+    service = str(config.get("service_name") or "app").strip()
+    targets = (
+        f"{POSTGRES_SERVICE} {service}"
+        if config.get("include_postgres")
+        else service
+    )
 
     deploy_sh = f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -677,10 +1059,11 @@ CMD="${{1:-up}}"
 case "$CMD" in
   up|start)
     echo "==> Deploying {bundle}..."
-    # Application only: the observability containers publish fixed host ports
-    # (3100/12345/3000) and fail to bind on any host that already runs a stack.
-    # Use `./deploy.sh full` when you do want loki + alloy + grafana here.
-    docker compose up -d --build intelligence-service
+    # The application plus its bundled database (when present). The
+    # observability containers publish fixed host ports (3100/12345/3000) and
+    # fail to bind on any host that already runs a stack. Use `./deploy.sh full`
+    # when you do want loki + alloy + grafana here.
+    docker compose up -d --build {targets}
     echo "==> Running readiness probe..."
     ./verify.sh
     ;;
@@ -696,7 +1079,7 @@ case "$CMD" in
   restart)
     echo "==> Restarting {bundle}..."
     docker compose down
-    docker compose up -d --build intelligence-service
+    docker compose up -d --build {targets}
     ./verify.sh
     ;;
   *)
@@ -716,15 +1099,21 @@ CMD="${{1:-up}}"
 case "$CMD" in
   up|start)
     echo "==> Deploying {bundle}..."
-    docker compose up -d --build intelligence-service
-    echo "==> Waiting for intelligence-service to report healthy..."
+    docker compose up -d --build {targets}
+    echo "==> Waiting for {service} to report healthy..."
+    healthy=0
     for _ in $(seq 1 30); do
-      if docker compose ps intelligence-service | grep -q "healthy"; then
-        echo "==> intelligence-service is healthy."
+      if docker compose ps {service} | grep -q "healthy"; then
+        echo "==> {service} is healthy."
+        healthy=1
         break
       fi
       sleep 2
     done
+    if [ "$healthy" -ne 1 ]; then
+      echo "[FAIL] {service} did not report healthy within 60s" >&2
+      exit 1
+    fi
     ;;
   down|stop)
     echo "==> Stopping {bundle}..."
@@ -733,7 +1122,7 @@ case "$CMD" in
   restart)
     echo "==> Restarting {bundle}..."
     docker compose down
-    docker compose up -d --build intelligence-service
+    docker compose up -d --build {targets}
     ;;
   *)
     docker compose "$@"
@@ -775,7 +1164,7 @@ Set-Location $here
 switch ($Action.ToLower()) {{
     "up" {{
         Write-Host "==> Deploying {bundle}..."
-        docker compose up -d --build
+        docker compose up -d --build {targets}
         & .\\verify.ps1
     }}
     "down" {{
@@ -785,7 +1174,7 @@ switch ($Action.ToLower()) {{
     "restart" {{
         Write-Host "==> Restarting {bundle}..."
         docker compose down
-        docker compose up -d --build
+        docker compose up -d --build {targets}
         & .\\verify.ps1
     }}
     default {{
@@ -804,11 +1193,9 @@ Write-Host "==> Probing readiness on $url ..."
 $ready = $false
 for ($attempt = 0; $attempt -lt 30; $attempt++) {{
     try {{
-        $resp = Invoke-RestMethod -Uri $url -Method Get -TimeoutSec 3 -ErrorAction Stop
-        if ($resp.status -eq "ready") {{
-            $ready = $true
-            break
-        }}
+        Invoke-RestMethod -Uri $url -Method Get -TimeoutSec 3 -ErrorAction Stop | Out-Null
+        $ready = $true
+        break
     }} catch {{
         # keep waiting
     }}
@@ -842,7 +1229,7 @@ exit /b %RC%
 
 :up
 echo ==^> Deploying __BUNDLE__...
-docker compose up -d --build
+docker compose up -d --build __TARGETS__
 if errorlevel 1 ( echo [FAIL] docker compose up failed & popd & exit /b 1 )
 call :wait_ready
 set "RC=%ERRORLEVEL%"
@@ -859,7 +1246,7 @@ exit /b %RC%
 :restart
 echo ==^> Restarting __BUNDLE__...
 docker compose down
-docker compose up -d --build
+docker compose up -d --build __TARGETS__
 if errorlevel 1 ( echo [FAIL] docker compose up failed & popd & exit /b 1 )
 call :wait_ready
 set "RC=%ERRORLEVEL%"
@@ -872,7 +1259,7 @@ for /f "usebackq tokens=1,2 delims==" %%A in (`findstr /b /c:"HOST_PORT=" ".env"
 echo ==^> Waiting for /ready on port %PORT%...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "for($i=0;$i -lt 60;$i++){try{Invoke-RestMethod -Uri ('http://127.0.0.1:' + '%PORT%' + '/ready') -TimeoutSec 3 | Out-Null; Write-Host '[OK] Service is ready'; exit 0}catch{Start-Sleep -Seconds 2}}; Write-Host '[FAIL] timed out waiting for /ready'; exit 1"
 exit /b %ERRORLEVEL%
-""".replace("__BUNDLE__", bundle).replace("__PORT__", str(port))
+""".replace("__BUNDLE__", bundle).replace("__PORT__", str(port)).replace("__TARGETS__", targets)
 
     return {
         "deploy.sh": (deploy_sh, LF),
@@ -901,6 +1288,7 @@ def render_version_txt(config: dict[str, Any]) -> str:
     lines.append(f"Image: {config['image_tag']}")
     lines.append(f"Compose Project: {config['_project']}")
     lines.append(f"Container Name: {config['_container_name'] or '(compose-managed, no fixed name)'}")
+    lines.append(f"Service Name: {config.get('service_name') or 'app'}")
     if config.get("purpose"):
         lines.append(f"Purpose: {config['purpose']}")
     lines.append("")
@@ -935,6 +1323,14 @@ def render_version_txt(config: dict[str, Any]) -> str:
         )
     lines.append("")
     lines.append(f"Observability Stack: {'loki + alloy + grafana' if config.get('include_observability') else 'disabled'}")
+    lines.append(
+        "Database: "
+        + (
+            f"postgres (bundled: {config.get('postgres_image')}, internal network)"
+            if config.get("include_postgres")
+            else "external (DATABASE_URL required)"
+        )
+    )
     exclusions = config.get("exclusions") or []
     lines.append(f"Exclusions: {', '.join(exclusions) if exclusions else '(none)'}")
     credential_model = config.get("credential_model") or (
@@ -944,9 +1340,11 @@ def render_version_txt(config: dict[str, Any]) -> str:
     lines.append(f"Credential Model: {credential_model}")
     lines.append("")
     lines.append("Packaging Invariants:")
-    lines.append("  - Model and location values in docker-compose.yml are LITERAL strings;")
-    lines.append("    only INTELLIGENCE_API_KEY is interpolated. An exported LITELLM_* or")
-    lines.append("    VERTEXAI_LOCATION in the operator shell cannot override this bundle.")
+    lines.append("  - Model, location and feature values in docker-compose.yml are LITERAL")
+    lines.append("    strings; an exported LITELLM_* or VERTEXAI_LOCATION in the operator")
+    lines.append("    shell cannot override this bundle. Only required_env, declared")
+    lines.append("    compose_interpolated keys, HOST_PORT, COMPOSE_PROJECT_NAME,")
+    lines.append("    POSTGRES_PASSWORD and GRAFANA_ADMIN_PASSWORD are interpolated.")
     lines.append("  - SHA256SUMS is generated after every other file and covers every file")
     lines.append("    in the bundle except SHA256SUMS itself.")
     return "\n".join(lines) + "\n"
@@ -960,6 +1358,12 @@ def render_release_manifest(config: dict[str, Any], repo: str, file_count: int) 
     def qual(value: str) -> str:
         return qualify_model(value, provider) or "(inherit primary)"
 
+    database_text = (
+        f"Postgres (bundled: {config.get('postgres_image')})"
+        if config.get("include_postgres")
+        else "external (DATABASE_URL required)"
+    )
+
     lines = [
         f"# Release Manifest - {config['_bundle_name']}",
         "",
@@ -967,6 +1371,7 @@ def render_release_manifest(config: dict[str, Any], repo: str, file_count: int) 
         f"- **Application Version:** {config.get('app_version') or config['version']}",
         f"- **Image Tag:** `{config['image_tag']}`",
         f"- **Compose Project:** `{config['_project']}`",
+        f"- **Service Name:** `{config.get('service_name') or 'app'}`",
         f"- **Container Name:** {config['_container_name'] or '(compose-managed)'}",
         f"- **Source Repository:** `{repo}`",
         f"- **Target Port:** {config['port']}",
@@ -977,13 +1382,16 @@ def render_release_manifest(config: dict[str, Any], repo: str, file_count: int) 
         f"- **Text Location:** `{locations.get('text', '')}`",
         f"- **Live Location:** `{locations.get('live', '')}`",
         f"- **Observability:** {'loki 3.5 + alloy 1.9 + grafana 11.6' if config.get('include_observability') else 'disabled'}",
+        f"- **Database:** {database_text}",
         f"- **Files (excluding SHA256SUMS):** {file_count}",
         "- **Packaging Engine:** Python standard library only (UTF-8 without BOM)",
         "",
         "## Packaging invariants",
         "",
-        "1. Model and location values are literal in `docker-compose.yml`; only",
-        "   `INTELLIGENCE_API_KEY` is interpolated.",
+        "1. Model, location and feature values are literal in `docker-compose.yml`;",
+        "   only `required_env`, `compose_interpolated`, `HOST_PORT`,",
+        "   `COMPOSE_PROJECT_NAME`, `POSTGRES_PASSWORD` and",
+        "   `GRAFANA_ADMIN_PASSWORD` are interpolated.",
         "2. `SHA256SUMS` is written last, before archive creation; the archive is",
         "   hashed after creation.",
         "3. `container_name` derives from the compose project name, or is omitted,",
@@ -1021,10 +1429,13 @@ def render_security_md(config: dict[str, Any]) -> str:
     else:
         lines.extend(
             [
-                "This archive contains configuration but no credential material.",
+                "This archive contains configuration and a bundled `.env` copied from",
+                f"`{config.get('env_file') or '.env'}`. That env file may contain credentials;",
+                "this archive does not embed a separate `secrets/` credential file.",
                 "",
-                f"Before deploying, place the service credential file at",
-                f"`secrets/{config['_secret_name']}`. The stack will not start without it.",
+                "Before deploying, place the service credential file at",
+                f"`secrets/{config['_secret_name']}` if your service needs it. The stack",
+                "will not start without that file.",
             ]
         )
     lines.extend(
@@ -1032,8 +1443,15 @@ def render_security_md(config: dict[str, Any]) -> str:
             "",
             "## Runtime exposure",
             "",
-            "- Observability ports (3100, 12345, 3000) bind to 127.0.0.1 only.",
-            f"- The engine port ({config['port']}) is published on "
+        ]
+    )
+    if config.get("include_observability"):
+        lines.append("- Observability ports (3100, 12345, 3000) bind to 127.0.0.1 only.")
+    else:
+        lines.append("- Observability stack is disabled in this bundle.")
+    lines.extend(
+        [
+            f"- The service port ({config['port']}) is published on "
             f"`${{HOST_PORT:-{config['port']}}}`;",
             "  restrict it at the network layer to trusted callers.",
         ]
@@ -1063,7 +1481,13 @@ class BundlePackager:
         )
         self.secret_name = str(secret_name)
         self.secret_embedded = bool(str(config.get("secret_path") or "").strip())
-        container = (config.get("container_name") or "").replace("{project}", self.project).strip()
+        service = str(config.get("service_name") or "app").strip()
+        container = (
+            (config.get("container_name") or "")
+            .replace("{project}", self.project)
+            .replace("{service}", service)
+            .strip()
+        )
         self.out_dir = os.path.abspath(str(config["out_dir"]))
 
         self.config = dict(config)
@@ -1089,6 +1513,10 @@ class BundlePackager:
             f"copy application context  <repo>/{self.config['python_source']} -> application/",
             "copy build files          Dockerfile, pyproject.toml, uv.lock, .dockerignore",
         ]
+        if self.config.get("include_postgres"):
+            steps.append(
+                f"copy postgres migrations  <repo>/{self.config['postgres_migrations']} -> db/migrations"
+            )
         if self.config.get("include_observability"):
             steps.append(
                 f"copy observability        <repo>/{self.config['observability_source']} -> observability/"
@@ -1115,16 +1543,31 @@ class BundlePackager:
 
     def _build_application(self) -> None:
         app_dir = os.path.join(self.staging_dir, "application")
+        source_root = os.path.join(self.repo, str(self.config["python_source"]))
         source_name = os.path.basename(str(self.config["python_source"]).rstrip("/\\"))
+        exclusions = list(self.config.get("exclusions") or [])
+        # Never copy the staging/handoff output directory into its own source copy.
+        try:
+            rel_out = os.path.relpath(
+                os.path.realpath(self.out_dir), os.path.realpath(source_root)
+            ).replace(os.sep, "/")
+        except ValueError:
+            rel_out = ""
+        if rel_out and rel_out != "." and not rel_out.startswith("../"):
+            exclusions.append(rel_out)
         shutil.copytree(
-            os.path.join(self.repo, str(self.config["python_source"])),
+            source_root,
             os.path.join(app_dir, source_name),
-            ignore=_copy_ignore,
+            ignore=_copy_ignore_for(source_root, exclusions),
         )
 
         templates_src = os.path.join(self.repo, "templates")
         if os.path.isdir(templates_src):
-            shutil.copytree(templates_src, os.path.join(app_dir, "templates"), ignore=_copy_ignore)
+            shutil.copytree(
+                templates_src,
+                os.path.join(app_dir, "templates"),
+                ignore=_copy_ignore_for(self.repo, exclusions),
+            )
         else:
             os.makedirs(os.path.join(app_dir, "templates"), exist_ok=True)
 
@@ -1134,6 +1577,21 @@ class BundlePackager:
         write_text(
             os.path.join(app_dir, ".dockerignore"),
             str(self.config.get("dockerignore") or DEFAULT_DOCKERIGNORE),
+        )
+
+    def _build_postgres(self) -> None:
+        if not self.config.get("include_postgres"):
+            return
+        source = os.path.join(self.repo, str(self.config["postgres_migrations"]))
+        if not os.path.isdir(source):
+            raise PackagingError(
+                f"postgres migrations not found: {source} "
+                "(set postgres_migrations in the config)"
+            )
+        shutil.copytree(
+            source,
+            os.path.join(self.staging_dir, "db", "migrations"),
+            ignore=_copy_ignore_for(source, self.config.get("exclusions") or []),
         )
 
     def _build_observability(self) -> None:
@@ -1195,19 +1653,19 @@ class BundlePackager:
             "VERTEXAI_LOCATION": str(locations.get("text", "")),
             "GEMINI_LIVE_LOCATION": str(locations.get("live", "")),
             "GEMINI_FALLBACK_THINKING_LEVEL": str(models.get("fallback_thinking_level", "LOW")),
-            "ENABLE_IMPROVE_SECOND_PASS": (
-                "true" if self.config["features"].get("improve_second_pass") else "false"
-            ),
-            "ENABLE_CONSOLIDATED_ANALYZE": (
-                "true" if self.config["features"].get("consolidated_analyze") else "false"
-            ),
             "CORS_ORIGINS": ",".join(self.config.get("cors_origins") or []),
         }
+        features = self.config.get("features") or {}
+        for feature, env_key in FEATURE_ENV_MAP.items():
+            if feature in features:
+                overrides[env_key] = "true" if features.get(feature) else "false"
         live = qualify_model(models.get("live", ""), provider)
         if live:
             overrides["GEMINI_LIVE_MODEL"] = live
         if locations.get("conversation"):
             overrides["CONVERSATION_VERTEXAI_LOCATION"] = str(locations["conversation"])
+        for key, value in (self.config.get("extra_env") or {}).items():
+            overrides[str(key)] = str(value)
         return overrides
 
     def _build_env(self) -> dict[str, str]:
@@ -1215,6 +1673,16 @@ class BundlePackager:
         source = os.path.join(self.repo, str(self.config["env_file"]))
         pairs = read_env_file(source)
         overrides = self._env_overrides()
+        if self.config.get("include_postgres"):
+            current = {
+                key: line.split("=", 1)[1].strip()
+                for key, line in pairs
+                if key is not None
+            }
+            if not current.get("POSTGRES_PASSWORD"):
+                raise PackagingError(
+                    f"include_postgres requires a non-empty POSTGRES_PASSWORD in {source}"
+                )
 
         out_lines: list[str] = []
         handled: set[str] = set()
@@ -1334,6 +1802,24 @@ class BundlePackager:
 
     def run(self) -> dict[str, Any]:
         """Build the bundle. Order matters: files, then sums, then archive."""
+        real_out = os.path.realpath(self.out_dir)
+        real_repo = os.path.realpath(self.repo)
+        if real_out == real_repo:
+            raise PackagingError(
+                f"out_dir must not be the repo root ({self.repo}); it would be mutated during staging"
+            )
+        for label, path in (
+            ("staging dir", self.staging_dir),
+            ("archive", self.archive_path),
+        ):
+            real_target = os.path.realpath(path)
+            try:
+                contained = os.path.commonpath([real_out, real_target]) == real_out
+            except ValueError:
+                contained = False
+            if not contained:
+                raise PackagingError(f"{label} escapes out_dir: {path}")
+
         if self.dry_run:
             return {
                 "dry_run": True,
@@ -1343,11 +1829,6 @@ class BundlePackager:
                 "plan": self.plan(),
             }
 
-        if os.path.abspath(self.out_dir) == self.repo:
-            raise PackagingError(
-                f"out_dir must not be the repo root ({self.repo}); it would be mutated during staging"
-            )
-
         # Idempotent: replace the staging dir and the artifact.
         if os.path.isdir(self.staging_dir):
             shutil.rmtree(self.staging_dir)
@@ -1356,6 +1837,7 @@ class BundlePackager:
             os.remove(self.archive_path)
 
         self._build_application()
+        self._build_postgres()
         self._build_observability()
         self._build_secrets()
         env_values = self._build_env()
@@ -1398,6 +1880,87 @@ def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]
     return result
 
 
+def _validate_overlay(overlay: dict[str, Any]) -> None:
+    """Validate a bundle.json profile before it is merged over defaults."""
+    unknown = sorted(set(overlay) - set(DEFAULT_CONFIG))
+    if unknown:
+        raise PackagingError(
+            "unknown config key(s): "
+            + ", ".join(unknown)
+            + "; supported keys are: "
+            + ", ".join(sorted(DEFAULT_CONFIG))
+        )
+
+    dict_keys = {"models", "locations", "extra_env", "compose_interpolated", "features"}
+    str_list_keys = {"compose_passthrough", "required_env", "cors_origins", "exclusions"}
+    for key, value in overlay.items():
+        default = DEFAULT_CONFIG[key]
+        if key in dict_keys:
+            if not isinstance(value, dict):
+                raise PackagingError(f"config key '{key}' must be a JSON object")
+        elif key in str_list_keys:
+            if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                raise PackagingError(f"config key '{key}' must be a list of strings")
+        elif key == "endpoints":
+            if not isinstance(value, list) or not all(
+                isinstance(item, dict)
+                and set(item) <= {"method", "path", "purpose"}
+                and all(isinstance(v, str) for v in item.values())
+                for item in value
+            ):
+                raise PackagingError(
+                    "config key 'endpoints' must be a list of {method, path, purpose} string objects"
+                )
+        elif isinstance(default, bool):
+            if not isinstance(value, bool):
+                raise PackagingError(f"config key '{key}' must be a boolean")
+        elif isinstance(default, int):
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise PackagingError(f"config key '{key}' must be an integer")
+        elif isinstance(default, str) or default is None:
+            if not isinstance(value, str) and not (default is None and value is None):
+                raise PackagingError(f"config key '{key}' must be a string")
+
+    models = overlay.get("models")
+    if isinstance(models, dict):
+        allowed = set(DEFAULT_CONFIG["models"])
+        extra = sorted(set(models) - allowed)
+        if extra:
+            raise PackagingError("unknown models key(s): " + ", ".join(extra))
+        for key, value in models.items():
+            if key in ("fallbacks", "vision_fallbacks"):
+                if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                    raise PackagingError(f"models.{key} must be a list of strings")
+            elif not isinstance(value, str):
+                raise PackagingError(f"models.{key} must be a string")
+
+    locations = overlay.get("locations")
+    if isinstance(locations, dict):
+        allowed = set(DEFAULT_CONFIG["locations"])
+        extra = sorted(set(locations) - allowed)
+        if extra:
+            raise PackagingError("unknown locations key(s): " + ", ".join(extra))
+        for key, value in locations.items():
+            if not isinstance(value, str):
+                raise PackagingError(f"locations.{key} must be a string")
+
+    features = overlay.get("features")
+    if isinstance(features, dict):
+        extra = sorted(set(features) - set(FEATURE_ENV_MAP))
+        if extra:
+            raise PackagingError("unknown features key(s): " + ", ".join(extra))
+        for key, value in features.items():
+            if not isinstance(value, bool):
+                raise PackagingError(f"features.{key} must be a boolean")
+
+    for section in ("extra_env", "compose_interpolated"):
+        entries = overlay.get(section)
+        if isinstance(entries, dict):
+            for key, value in entries.items():
+                if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+                    raise PackagingError(f"{section}.{key} must be a string or number")
+
+
 def build_config(args: argparse.Namespace) -> tuple[dict[str, Any], str]:
     """Merge defaults <- JSON config <- CLI flags. Returns (config, repo)."""
     config = json.loads(json.dumps(DEFAULT_CONFIG))  # deep copy
@@ -1409,6 +1972,7 @@ def build_config(args: argparse.Namespace) -> tuple[dict[str, Any], str]:
             overlay = json.load(handle)
         if not isinstance(overlay, dict):
             raise PackagingError("config file must contain a JSON object")
+        _validate_overlay(overlay)
         config = _deep_merge(config, overlay)
 
     repo = os.path.abspath(args.repo or os.getcwd())
@@ -1420,22 +1984,27 @@ def build_config(args: argparse.Namespace) -> tuple[dict[str, Any], str]:
         "out_dir": args.out_dir,
         "python_source": args.python_source,
         "include_observability": args.include_observability,
+        "include_postgres": getattr(args, "include_postgres", None),
         "secret_path": args.embed_secrets,
         "env_file": args.env_file,
         "compose_template": args.compose_template,
-        "extract_dir": args.extract_dir,
         "port": args.port,
         "container_name": args.container_name,
         "project_name": args.project_name,
+        "service_name": getattr(args, "service_name", None),
     }
     for key, value in overrides.items():
         if value is not None:
             config[key] = value
 
-    # Generic tool: a relative secret path belongs to the target repo, not to cwd.
+    # Generic tool: relative path keys belong to the target repo, not to cwd.
     secret = str(config.get("secret_path") or "").strip()
     if secret and not os.path.isabs(secret):
         config["secret_path"] = os.path.normpath(os.path.join(repo, secret))
+
+    template = str(config.get("compose_template") or "builtin")
+    if template != "builtin" and not os.path.isabs(template):
+        config["compose_template"] = os.path.normpath(os.path.join(repo, template))
 
     if args.location:
         config["locations"]["text"] = args.location
@@ -1475,6 +2044,9 @@ def _build_fixture(root: str) -> None:
     os.makedirs(os.path.join(root, "src"), exist_ok=True)
     write_text(os.path.join(root, "src", "__init__.py"), "")
     write_text(os.path.join(root, "src", "main.py"), "app = None\n")
+    write_text(os.path.join(root, "src", ".env"), "SECRET=should-not-copy\n")
+    os.makedirs(os.path.join(root, "src", "tests"), exist_ok=True)
+    write_text(os.path.join(root, "src", "tests", "test_ignored.py"), "")
     os.makedirs(os.path.join(root, "templates"), exist_ok=True)
     write_text(os.path.join(root, "templates", "index.html"), "<html></html>\n")
     write_text(os.path.join(root, "Dockerfile"), "FROM python:3.12-slim\n")
@@ -1486,12 +2058,16 @@ def _build_fixture(root: str) -> None:
         "ENVIRONMENT=development\n"
         "LITELLM_DEFAULT_MODEL=vertex_ai/some-stale-model\n"
         "VERTEXAI_LOCATION=global\n"
-        "INTELLIGENCE_API_KEY=fixture-key-value\n"
+        "APP_API_KEY=fixture-key-value\n"
         "SARVAM_API_KEY=fixture-sarvam-value\n"
-        "VERTEX_PROJECT=fixture-project\n",
+        "VERTEX_PROJECT=fixture-project\n"
+        "POSTGRES_PASSWORD=fixture-pg-pass\n",
     )
     os.makedirs(os.path.join(root, "secrets"), exist_ok=True)
     write_text(os.path.join(root, "secrets", "gemini-sa.json"), '{"type": "service_account"}\n')
+    migrations = os.path.join(root, "db", "migrations")
+    os.makedirs(migrations, exist_ok=True)
+    write_text(os.path.join(migrations, "001_init.sql"), "-- fixture migration\n")
     obs_root = os.path.join(root, "deployment", "observability")
     for rel, content in _FIXTURE_OBSERVABILITY.items():
         write_text(os.path.join(obs_root, rel.replace("/", os.sep)), content)
@@ -1521,31 +2097,63 @@ def _verify_sums(staging: str) -> int:
     return len(lines)
 
 
-def _selftest_config(fixture: str, out_dir: str, **overrides: Any) -> dict[str, Any]:
-    config, _repo = build_config(
-        argparse.Namespace(
-            config=None,
-            repo=fixture,
-            name="fixture-bundle",
-            version="v0.0.1-selftest",
-            image_tag="fixture/image:v0.0.1-selftest",
-            out_dir=out_dir,
-            python_source=None,
-            include_observability=None,
-            embed_secrets=os.path.join(fixture, "secrets", "gemini-sa.json"),
-            env_file=None,
-            compose_template=None,
-            extract_dir=None,
-            port=None,
-            container_name=None,
-            project_name=None,
-            location=None,
-            live_location=None,
-            model=None,
-            live_model=None,
-            cors_origin=None,
-        )
+def _selftest_args(fixture: str, out_dir: str, **overrides: Any) -> argparse.Namespace:
+    args = argparse.Namespace(
+        config=None,
+        repo=fixture,
+        name="fixture-bundle",
+        version="v0.0.1-selftest",
+        image_tag="fixture/image:v0.0.1-selftest",
+        out_dir=out_dir,
+        python_source=None,
+        include_observability=None,
+        include_postgres=None,
+        service_name=None,
+        embed_secrets=os.path.join(fixture, "secrets", "gemini-sa.json"),
+        env_file=None,
+        compose_template=None,
+        port=None,
+        container_name=None,
+        project_name=None,
+        location=None,
+        live_location=None,
+        model=None,
+        live_model=None,
+        cors_origin=None,
     )
+    for key, value in overrides.items():
+        setattr(args, key, value)
+    return args
+
+
+def _selftest_config(fixture: str, out_dir: str, **overrides: Any) -> dict[str, Any]:
+    config, _repo = build_config(_selftest_args(fixture, out_dir))
+    config["models"] = {
+        "provider": "vertex_ai",
+        "primary": "gemini-3.5-flash",
+        "reasoning": "",
+        "fallbacks": ["gemini-2.5-flash"],
+        "vision": "",
+        "vision_fallbacks": [],
+        "live": "gemini-live-2.5-flash-native-audio",
+        "fallback_thinking_level": "LOW",
+    }
+    config["locations"] = {"text": "asia-south1", "live": "us-central1", "conversation": ""}
+    config["required_env"] = ["APP_API_KEY"]
+    config["compose_passthrough"] = ["VERTEX_PROJECT"]
+    config["extra_env"] = {
+        "GEMINI_STT_MODEL": "fixture-stt-model",
+        "GEMINI_TTS_MODEL": "fixture-tts-model",
+        "GEMINI_TTS_LOCATION": "global",
+        "GEMINI_TTS_VOICE": "fixture-tts-voice",
+        "GEMINI_LIVE_VOICE": "fixture-live-voice",
+    }
+    config["compose_interpolated"] = {
+        "CALLBACK_URL": "",
+        "CALLBACK_API_KEY": "",
+        "CALLBACK_TIMEOUT_S": "15",
+    }
+    config["features"] = {"improve_second_pass": False, "consolidated_analyze": True}
     config.update(overrides)
     return config
 
@@ -1645,11 +2253,16 @@ def run_self_test() -> int:
             assert os.path.isfile(os.path.join(staging, rel.replace("/", os.sep))), f"missing {rel}"
         ok(f"layout complete ({len(expected)} required entries)")
 
-        for absent in ("observability/README.md", "application/src/__pycache__"):
+        for absent in (
+            "observability/README.md",
+            "application/src/__pycache__",
+            "application/src/tests/test_ignored.py",
+            "application/src/.env",
+        ):
             assert not os.path.exists(os.path.join(staging, absent.replace("/", os.sep))), (
                 f"should have been excluded: {absent}"
             )
-        ok("observability README and caches excluded")
+        ok("observability README, caches, exclusions and sensitive files excluded")
 
         # DEFECT 2: SHA256SUMS written last and verifies.
         count = _verify_sums(staging)
@@ -1686,18 +2299,26 @@ def run_self_test() -> int:
         ):
             for needle in (f"${{{key}", f"${{{key}:"):
                 assert needle not in compose_text, f"{key} must not be interpolated in compose"
-        assert "- INTELLIGENCE_API_KEY=${INTELLIGENCE_API_KEY}\n" in compose_text
+        assert f"- APP_API_KEY=${{APP_API_KEY}}\n" in compose_text
         assert "fixture-key-value" not in compose_text, "secrets must not be inlined into compose"
-        ok("compose has literal model/location values; only the secret is interpolated")
+        assert f"- VERTEX_PROJECT=fixture-project\n" in compose_text
+        assert "- GEMINI_STT_MODEL=fixture-stt-model\n" in compose_text
+        assert "- CALLBACK_TIMEOUT_S=${CALLBACK_TIMEOUT_S:-15}\n" in compose_text
+        assert "- CALLBACK_URL=${CALLBACK_URL:-}\n" in compose_text
+        assert "- ENABLE_IMPROVE_SECOND_PASS=false\n" in compose_text
+        assert "services:\n  app:\n" in compose_text
+        assert "- SERVICE_NAME=app\n" in compose_text
+        ok("compose has literal model/location values and declared interpolations")
 
         # .env resolved the overrides, .env.example redacted the secrets.
         bundle_env = read_text(os.path.join(staging, ".env"))
         assert f"LITELLM_DEFAULT_MODEL={primary}" in bundle_env, "compose/.env model must agree"
         assert "vertex_ai/some-stale-model" not in bundle_env, "stale .env model must be replaced"
+        assert "GEMINI_STT_MODEL=fixture-stt-model" in bundle_env
         example = read_text(os.path.join(staging, ".env.example"))
         assert "fixture-key-value" not in example, ".env.example must redact the service key"
         assert "fixture-sarvam-value" not in example, ".env.example must redact provider keys"
-        assert "INTELLIGENCE_API_KEY=your_" in example
+        assert "APP_API_KEY=your_app_api_key_here" in example
         ok(".env overrides applied and .env.example redacts credentials")
 
         # VERSION.txt carries the required facts.
@@ -1711,12 +2332,8 @@ def run_self_test() -> int:
             "Live:",
             "Locations:",
             "Endpoints:",
-            "/api/v1/resume/analyze",
-            "/api/v1/job/match",
-            "/api/v1/job/optimize",
-            "/api/v1/conversation/session/scratch",
-            "/api/v1/conversation/ticket",
-            "/api/v1/conversation/ws/",
+            "/health",
+            "/ready",
             "Exclusions:",
             "Credential Model:",
         ):
@@ -1754,8 +2371,116 @@ def run_self_test() -> int:
         assert dry["plan"], "dry run must report a plan"
         ok("dry run reports a plan without writing")
 
+        # Profile file: unknown keys, placeholders and collisions fail fast.
+        profile_path = os.path.join(fixture, "bundle.json")
+        profile = {
+            "models": {
+                "provider": "vertex_ai",
+                "primary": "gemini-3.5-flash",
+                "fallbacks": ["gemini-2.5-flash"],
+                "live": "gemini-live-2.5-flash-native-audio",
+            },
+            "locations": {"text": "asia-south1", "live": "us-central1"},
+            "required_env": ["APP_API_KEY"],
+            "compose_passthrough": ["VERTEX_PROJECT"],
+            "extra_env": {"CUSTOM_FLAG": "on"},
+            "compose_interpolated": {"DEPLOY_TIMEOUT_S": "15"},
+            "service_name": "web",
+        }
+        write_text(profile_path, json.dumps(profile, indent=2) + "\n")
+        profile_config, _ = build_config(
+            _selftest_args(fixture, os.path.join(tmp, "profile-out"), config=profile_path)
+        )
+        assert profile_config["models"]["primary"] == "gemini-3.5-flash"
+        assert profile_config["extra_env"]["CUSTOM_FLAG"] == "on"
+        assert profile_config["service_name"] == "web"
+        validate_config(profile_config, fixture)
+        ok("--config profile deep-merges and validates")
+
+        unknown_profile = os.path.join(tmp, "unknown.json")
+        write_text(unknown_profile, json.dumps({"typo_key": True}) + "\n")
+        try:
+            build_config(_selftest_args(fixture, out_dir, config=unknown_profile))
+        except PackagingError as exc:
+            assert "unknown config key" in str(exc), exc
+        else:
+            raise AssertionError("unknown config key must be rejected")
+        ok("unknown profile keys are rejected")
+
+        placeholder_config = _selftest_config(fixture, out_dir)
+        placeholder_config["models"]["primary"] = "<text-model>"
+        try:
+            validate_config(placeholder_config, fixture)
+        except PackagingError as exc:
+            assert "placeholder" in str(exc), exc
+        else:
+            raise AssertionError("unfilled example placeholder must be rejected")
+        ok("example placeholders are rejected")
+
+        secret_profile = _selftest_config(fixture, out_dir)
+        secret_profile["compose_passthrough"] = ["LANGSMITH_API_KEY"]
+        try:
+            validate_config(secret_profile, fixture)
+        except PackagingError as exc:
+            assert "credential" in str(exc), exc
+        else:
+            raise AssertionError("secret-shaped passthrough key must be rejected")
+        collision_profile = _selftest_config(fixture, out_dir)
+        collision_profile["extra_env"] = {"VERTEXAI_LOCATION": "us-central1"}
+        try:
+            validate_config(collision_profile, fixture)
+        except PackagingError as exc:
+            assert "collides" in str(exc), exc
+        else:
+            raise AssertionError("colliding extra_env key must be rejected")
+        ok("secret passthrough and env collisions are rejected")
+
+        escape_profile = _selftest_config(fixture, out_dir)
+        escape_profile["python_source"] = "../outside"
+        try:
+            validate_config(escape_profile, fixture)
+        except PackagingError as exc:
+            assert "inside the repository" in str(exc), exc
+        else:
+            raise AssertionError("path escaping the repo must be rejected")
+        name_profile = _selftest_config(fixture, out_dir)
+        name_profile["name"] = "../escape"
+        try:
+            validate_config(name_profile, fixture)
+        except PackagingError as exc:
+            assert "path-safe" in str(exc), exc
+        else:
+            raise AssertionError("path-traversing bundle name must be rejected")
+        ok("profile paths and bundle names are contained")
+
+        dry_profile = _selftest_config(fixture, out_dir)
+        dry_profile["version"] = ""
+        dry_profile["image_tag"] = ""
+        validate_config(dry_profile, fixture, dry_run=True)
+        ok("dry run validates a profile without run-specific version/image-tag")
+
+        # Postgres bundle: deterministic, migrations copied, launchers target app+db.
+        pg_config = _selftest_config(fixture, os.path.join(tmp, "pg-out"), include_postgres=True)
+        validate_config(pg_config, fixture)
+        pg_result = BundlePackager(pg_config, fixture).run()
+        pg_staging = pg_result["staging_dir"]
+        pg_compose = read_text(os.path.join(pg_staging, "docker-compose.yml"))
+        pg_env = read_text(os.path.join(pg_staging, ".env"))
+        assert "  db:\n" in pg_compose
+        assert "- DATABASE_URL=postgresql://app:${POSTGRES_PASSWORD}@db:5432/app\n" in pg_compose
+        assert os.path.isfile(os.path.join(pg_staging, "db", "migrations", "001_init.sql"))
+        assert "POSTGRES_PASSWORD=fixture-pg-pass" in pg_env
+        assert "db app" in read_text(os.path.join(pg_staging, "deploy.sh"))
+        assert "db app" in read_text(os.path.join(pg_staging, "launcher.cmd"))
+        assert "db app" in read_text(os.path.join(pg_staging, "deploy.ps1"))
+        pg_second = BundlePackager(pg_config, fixture).run()
+        assert pg_second["sha256"] == pg_result["sha256"], (
+            "postgres build must stay byte-reproducible with a fixed password"
+        )
+        ok("postgres bundle copies migrations, targets app+db, stays reproducible")
+
         # Custom compose template that omits the image tag must be rejected.
-        template = os.path.join(tmp, "compose.tpl.yml")
+        template = os.path.join(fixture, "compose.tpl.yml")
         write_text(
             template,
             "services:\n  app:\n    image: some/other-image:latest\n",
@@ -1817,16 +2542,44 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--include-observability",
         dest="include_observability",
-        action=argparse.BooleanOptionalAction,
+        action="store_true",
         default=None,
         help="include the loki/alloy/grafana stack (default: include)",
+    )
+    parser.add_argument(
+        "--no-observability",
+        "--no-include-observability",
+        dest="include_observability",
+        action="store_false",
+        default=None,
+        help="build without the observability stack",
+    )
+    parser.add_argument(
+        "--with-postgres",
+        dest="include_postgres",
+        action="store_true",
+        default=None,
+        help="bundle Postgres+pgvector with migrations and wire DATABASE_URL",
+    )
+    parser.add_argument(
+        "--no-postgres",
+        dest="include_postgres",
+        action="store_false",
+        default=None,
+        help="build without the bundled Postgres service",
+    )
+    parser.add_argument(
+        "--service-name",
+        dest="service_name",
+        default=None,
+        help="compose service name for the application (default: app)",
     )
     parser.add_argument(
         "--embed-secrets",
         dest="embed_secrets",
         default=None,
         metavar="PATH",
-        help="credential file to embed under secrets/",
+        help="credential file to embed under secrets/ (relative paths resolve against --repo)",
     )
     parser.add_argument("--env-file", dest="env_file", default=None, help="env file to use as the bundle base (default: .env)")
     parser.add_argument(
@@ -1836,20 +2589,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH|builtin",
         help="custom compose template path, or 'builtin'",
     )
-    parser.add_argument(
-        "--extract-dir",
-        dest="extract_dir",
-        default=None,
-        metavar="PATH",
-        help="explicit temp dir for extraction outside the workspace (no hardcoded default)",
-    )
     parser.add_argument("--port", type=int, default=None, help="container/service port (default: 7500)")
     parser.add_argument("--project-name", dest="project_name", default=None, help="compose project name (default: bundle name)")
     parser.add_argument(
         "--container-name",
         dest="container_name",
         default=None,
-        help="fixed container_name; {project} is substituted; '' omits it for side-by-side runs",
+        help="fixed container_name; {project} and {service} are substituted; '' omits it",
     )
     parser.add_argument("--location", default=None, help="text/vision Vertex location, literal in compose")
     parser.add_argument("--live-location", dest="live_location", default=None, help="Gemini Live location, literal in compose")
@@ -1910,10 +2656,7 @@ def main(argv: list[str] | None = None) -> int:
             for problem in problems:
                 print(f"WARNING (allowed): {problem}", file=sys.stderr)
 
-        validate_config(config, repo)
-
-        if config.get("extract_dir"):
-            config["_extract_dir"] = os.path.abspath(str(config["extract_dir"]))
+        validate_config(config, repo, dry_run=args.dry_run)
 
         result = BundlePackager(config, repo, dry_run=args.dry_run).run()
 
@@ -1942,7 +2685,7 @@ def main(argv: list[str] | None = None) -> int:
     except PackagingError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-    except (OSError, json.JSONDecodeError, KeyError) as exc:
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError, AttributeError) as exc:
         print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
 

@@ -24,9 +24,12 @@ CI runs both on Python 3.9, 3.12 and 3.13, and builds an sdist + wheel.
 
 These are not style preferences; each exists because a release broke without it.
 
-1. **Literal compose values.** Model, location, port and live settings are
-   literal in the generated `docker-compose.yml`. Only secrets are interpolated.
-   A `${VAR:-default}` here reintroduces silent runtime drift.
+1. **Literal compose values.** Model, location, feature, `extra_env` and
+   `compose_passthrough` values are literal in the generated
+   `docker-compose.yml`. Only deployer-owned keys (`required_env`,
+   `compose_interpolated`, `HOST_PORT`, `COMPOSE_PROJECT_NAME`,
+   `POSTGRES_PASSWORD`, `GRAFANA_ADMIN_PASSWORD`) are interpolated. A
+   `${VAR:-default}` on a pinned value reintroduces silent runtime drift.
 2. **Checksums last.** Files → `SHA256SUMS` → `tar.gz` → archive hash.
 3. **Executable bits explicit.** `0755` for `.sh`/`.cmd`, `0644` otherwise.
 4. **Single-command deploy.** Both `launcher.sh` and `launcher.cmd` must exist.
@@ -41,8 +44,11 @@ cannot regress it silently.
 - Python 3.9 compatible, stdlib only — no runtime dependencies.
 - Deterministic output: sorted walks, fixed newlines (LF), UTF-8 without BOM,
   `mtime = 0` in archives.
-- Keep the CLI surface small; prefer a flag over a config file, and a config
-  file over an environment variable.
+- Keep the CLI surface small; project-specific values belong in the per-project
+  `bundle.json` profile (`skills/bundlewright/bundle.example.json`), and the
+  skill itself stays generic. Use CLI flags for run-specific overrides.
+- Never hardcode one project's service name, models, regions, endpoints or env
+  keys into skill defaults.
 
 ## Pull requests
 

@@ -8,6 +8,10 @@ build/
 *.egg-info/
 *.tar.gz
 *.sha256
+.env
+.env.*
+!.env.example
+secrets/
 
 # local bundles built while testing
 /_out/

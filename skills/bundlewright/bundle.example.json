@@ -1,0 +1,54 @@
+{
+  "name": "<bundle-name>",
+  "service_name": "<service-name>",
+  "port": 7500,
+  "python_source": "src",
+  "include_observability": true,
+  "observability_source": "deployment/observability",
+  "include_postgres": false,
+  "postgres_image": "pgvector/pgvector:pg16",
+  "postgres_db": "<db-name>",
+  "postgres_user": "<db-user>",
+  "postgres_migrations": "db/migrations",
+  "env_file": ".env",
+  "out_dir": "<artifact-dir>",
+  "cors_origins": [
+    "https://app.example.com"
+  ],
+  "models": {
+    "provider": "<provider>",
+    "primary": "<text-model>",
+    "reasoning": "<reasoning-model>",
+    "fallbacks": [
+      "<fallback-model>"
+    ],
+    "vision": "<vision-model>",
+    "vision_fallbacks": [
+      "<vision-fallback-model>"
+    ],
+    "live": "<live-model>",
+    "fallback_thinking_level": "LOW"
+  },
+  "locations": {
+    "text": "<text-region>",
+    "live": "<live-region>",
+    "conversation": ""
+  },
+  "extra_env": {
+    "APP_FEATURE_FLAG": "<true-or-false>",
+    "SECONDARY_MODEL": "<model-name>",
+    "VOICE_NAME": "<voice-name>"
+  },
+  "required_env": [
+    "APP_API_KEY"
+  ],
+  "compose_passthrough": [
+    "APP_PROJECT_ID",
+    "LLM_TIMEOUT_SECONDS"
+  ],
+  "compose_interpolated": {
+    "EXTERNAL_API_URL": "",
+    "EXTERNAL_API_KEY": "",
+    "EXTERNAL_TIMEOUT_S": "15"
+  }
+}
